@@ -19,7 +19,11 @@ int pN[] = {MR1B, MR2B, ML1A, ML2A}; // 反转控制
 int MotorPWM = 255;
 float pwmMultiplier = 1.0;  // 默认为全速
 
-// 🧠 非线性摇杆 PWM 计算函数
+// 模式状态
+enum Mode { IDLE, AUTO, MANUAL };
+Mode mode = IDLE; // 初始不进入寻迹，按 START 才进入
+
+// 非线性摇杆 PWM 计算函数
 int getAnalogPWM(int analogVal) {
   float ratio = abs(analogVal - 127) / 127.0;
   if (ratio < 0.05) return 0; // 死区
@@ -44,75 +48,6 @@ void ps2B_PWM() {
   r1_last = r1_now;
   r2_last = r2_now;
 }
-
-// ✅ 动态速度控制函数（手动模式摇杆使用）
-// void RMotor_CTRL(int x, int y) {
-//   x = 255 - x;
-//   int pwmX = getAnalogPWM(x);
-//   int pwmY = getAnalogPWM(y);
-  
-//   int basePWM = max(pwmX, pwmY);
-//   int pwmLeft = basePWM;
-//   int pwmRight = basePWM * 0.9; // ✅ 右轮减速10%
-
-//   if (y <= (127 - 50)) {
-//     if (x <= (127 - 50)) {
-//       // 左前
-//       Motor.M[2].Forward(pwmLeft);
-//       Motor.M[3].Stop();
-//       Motor.M[0].Stop();
-//       Motor.M[1].Forward(pwmRight);
-//     } else if (x >= (127 + 50)) {
-//       // 右前
-//       Motor.M[2].Stop();
-//       Motor.M[3].Forward(pwmLeft);
-//       Motor.M[0].Forward(pwmRight);
-//       Motor.M[1].Stop();
-//     } else {
-//       // 前进
-//       Motor.M[2].Forward(pwmLeft);
-//       Motor.M[3].Forward(pwmLeft);
-//       Motor.M[0].Forward(pwmRight);
-//       Motor.M[1].Forward(pwmRight);
-//     }
-//   } else if (y >= (127 + 50)) {
-//     if (x <= (127 - 50)) {
-//       // 左后
-//       Motor.M[2].Reverse(pwmLeft);
-//       Motor.M[3].Stop();
-//       Motor.M[0].Stop();
-//       Motor.M[1].Reverse(pwmRight);
-//     } else if (x >= (127 + 50)) {
-//       // 右后
-//       Motor.M[2].Stop();
-//       Motor.M[3].Reverse(pwmLeft);
-//       Motor.M[0].Reverse(pwmRight);
-//       Motor.M[1].Stop();
-//     } else {
-//       // 后退
-//       Motor.M[2].Reverse(pwmLeft);
-//       Motor.M[3].Reverse(pwmLeft);
-//       Motor.M[0].Reverse(pwmRight);
-//       Motor.M[1].Reverse(pwmRight);
-//     }
-//   } else {
-//     if (x <= (127 - 50)) {
-//       // 左平移
-//       Motor.M[2].Forward(pwmLeft);
-//       Motor.M[3].Reverse(pwmLeft);
-//       Motor.M[0].Reverse(pwmRight);
-//       Motor.M[1].Forward(pwmRight);
-//     } else if (x >= (127 + 50)) {
-//       // 右平移
-//       Motor.M[2].Reverse(pwmLeft);
-//       Motor.M[3].Forward(pwmLeft);
-//       Motor.M[0].Forward(pwmRight);
-//       Motor.M[1].Reverse(pwmRight);
-//     } else {
-//       Motor.Stop();
-//     }
-//   }
-// }
 
 void RMotor_CTRL(int x, int y) {
   int pwmX = getAnalogPWM(x);
@@ -203,6 +138,12 @@ void motorControl() {
   }
 }
 
+void stopAllMotorsAndLedsIdle() {
+  Motor.Stop();
+  analogWrite(_ledB, 0);
+  analogWrite(_ledR, 0);
+}
+
 void setup() {
   Motor.attach(pP, pN);
 
@@ -219,31 +160,60 @@ void setup() {
   pinMode(_ledB, OUTPUT);
   digitalWrite(_ledB, 0);
   pinMode(_ledR, OUTPUT);
-  analogWrite(_ledR, 100);
+  analogWrite(_ledR, 0); // 初始不亮，按 START 后才亮（进入寻迹）
+  stopAllMotorsAndLedsIdle();
 }
 
 void loop() {
   ps2x.read_gamepad(false, ps2x_vibrate);
 
-  // 自动循迹模式
-  ReadSensor();
-  clac_PID();
-  motorControl();
+  // 处理 START 边缘：按一下切换 AUTO（寻迹）模式
+  static bool prevStart = false;
+  bool curStart = ps2x.Button(PSB_START);
+  if (curStart && !prevStart) {
+    // 只在非手动时响应 START（若在手动中，优先进入手动控制）
+    if (mode != MANUAL) {
+      if (mode == AUTO) {
+        mode = IDLE; // 退出自动 -> 回到空闲
+        Motor.Stop();
+        analogWrite(_ledR, 0); // 关闭自动灯
+      } else {
+        mode = AUTO; // 进入自动寻迹
+        analogWrite(_ledR, 100); // 红灯亮（自动）
+        analogWrite(_ledB, 0);
+      }
+    }
+  }
+  prevStart = curStart;
 
-  // ⏱ 按 Select 进入手动控制模式
+  // 如果当前是自动模式：读取传感器并控制电机
+  if (mode == AUTO) {
+    ReadSensor();
+    clac_PID();
+    motorControl();
+  } else {
+    // 非自动模式，确保电机停止（除非手动覆盖）
+    Motor.Stop();
+  }
+
+  // 按 Select 进入手动控制模式（按一次进入，按一次退出）
   if (ps2x.Button(PSB_SELECT)) {
+    // 进入手动前记住之前的模式（回到的时候恢复）
+    Mode before = mode;
+    mode = MANUAL;
     analogWrite(_ledB, 100); // 蓝灯亮（手动）
     analogWrite(_ledR, 0);   // 红灯灭
 
+    // 手动控制循环（与原来逻辑相同）
     while (true) {
       ps2x.read_gamepad(false, ps2x_vibrate);
-      ps2B_PWM(); // ✅ 调节速度倍率（L1/L2/R1/R2）
+      ps2B_PWM(); // 调节速度倍率（L1/L2/R1/R2）
 
       int lx = ps2x.Analog(PSS_LX); // 左摇杆水平
       int ly = ps2x.Analog(PSS_LY); // 左摇杆垂直
       int rx = ps2x.Analog(PSS_RX); // 右摇杆水平（自转）
 
-      // ✅ 优先处理方向键（↑↓←→）移动（右轮减速）
+      // 优先处理方向键（↑↓←→）移动（右轮减速）
       if (ps2x.Button(PSB_PAD_LEFT)) {
         int pwmLeft = 180 * pwmMultiplier;
         int pwmRight = pwmLeft * 0.9;
@@ -274,7 +244,7 @@ void loop() {
         Motor.M[1].Reverse(pwmRight);
       }
 
-      // ✅ 原地旋转（右摇杆控制）
+      // 原地旋转（右摇杆控制）
       else if (abs(rx - 127) > 20) {
         float spinMultiplier = 0.8; // 原地旋转速度降低
         int spinPWM = getAnalogPWM(rx) * spinMultiplier;
@@ -294,21 +264,29 @@ void loop() {
         }
       }
 
-      // ✅ 左摇杆 360°控制（修正左后↙、右后↘方向）
+      // 左摇杆 360°控制（修正左后↙、右后↘方向）
       else {
         RMotor_CTRL(lx, ly);
       }
 
-      // ✅ 再按一次 Select 退出手动控制
+      // 再按一次 Select 退出手动控制
       if (ps2x.Button(PSB_SELECT)) break;
 
       delay(16); // ~60fps 控制刷新
     }
 
-    // 退出手动控制，恢复自动循迹状态灯
-    analogWrite(_ledB, 0);
-    analogWrite(_ledR, 100);
+    // 退出手动，恢复之前的模式（before）
+    mode = before;
+    if (mode == AUTO) {
+      analogWrite(_ledB, 0);
+      analogWrite(_ledR, 100); // 恢复自动灯
+    } else {
+      // 回到空闲（未自动）
+      analogWrite(_ledB, 0);
+      analogWrite(_ledR, 0);
+      Motor.Stop();
+    }
   }
 
-  delay(16); // 自动模式更新频率
+  delay(16); // 主循环更新频率
 }
